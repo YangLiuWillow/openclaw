@@ -2413,8 +2413,48 @@ export async function startQaMockOpenAiServer(params?: {
   let lastRequest: MockOpenAiRequestSnapshot | null = null;
   const requests: MockOpenAiRequestSnapshot[] = [];
   let nextRequestCursor = 1;
-  const recordRequest = (snapshot: MockOpenAiRequestSnapshotInput) => {
-    const recorded = { ...snapshot, cursor: nextRequestCursor++ };
+  const recordRequest = (snapshot: MockOpenAiRequestSnapshotInput, events: StreamEvent[]) => {
+    const completedHandoffResult = readCompletedSubagentHandoffResult(snapshot.allInputText);
+    const emittedAssistantTexts = events.flatMap((event) => {
+      if (event.type !== "response.output_item.done" || event.item.type !== "message") {
+        return [];
+      }
+      const content = event.item.content;
+      if (!Array.isArray(content)) {
+        return [];
+      }
+      return content.flatMap((block) => {
+        if (!block || typeof block !== "object" || Array.isArray(block)) {
+          return [];
+        }
+        const text = (block as { text?: unknown }).text;
+        return typeof text === "string" && text.trim() ? [text] : [];
+      });
+    });
+    const recorded = {
+      ...snapshot,
+      cursor: nextRequestCursor++,
+      hasReadableCompletedHandoffResult: Boolean(completedHandoffResult),
+      emittedAssistantHasDelegatedSection: emittedAssistantTexts.some((text) =>
+        /(?:^|\n)\s*delegated task\s*:/i.test(text),
+      ),
+      emittedAssistantHasResultSection: emittedAssistantTexts.some((text) =>
+        /(?:^|\n)\s*result\s*:/i.test(text),
+      ),
+      emittedAssistantHasEvidenceSection: emittedAssistantTexts.some((text) =>
+        /(?:^|\n)\s*evidence\s*:/i.test(text),
+      ),
+      emittedAssistantContainsParsedChild: Boolean(
+        completedHandoffResult &&
+        emittedAssistantTexts.some((text) =>
+          text.replace(/\s+/g, " ").includes(completedHandoffResult),
+        ),
+      ),
+      emittedAssistantIsFunctionCall: events.some(
+        (event) =>
+          event.type === "response.output_item.done" && event.item.type === "function_call",
+      ),
+    };
     lastRequest = recorded;
     requests.push(recorded);
     if (requests.length > MOCK_OPENAI_DEBUG_REQUEST_LIMIT) {

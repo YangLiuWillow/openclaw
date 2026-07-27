@@ -64,6 +64,7 @@ import {
 import { normalizeInputHostnameAllowlist } from "./input-allowlist.js";
 import { resolveAgentRunUsage } from "./openai-agent-run-usage.js";
 import { resolveOpenAiCompatError, validateOpenAiSamplingParams } from "./openai-compat-errors.js";
+import { resolveOpenAiHttpAgentRunTerminalOutcome } from "./openai-http-terminal-outcome.js";
 import {
   isToolChoiceConstraintSatisfied,
   resolveUnsatisfiedToolChoiceMessage,
@@ -738,11 +739,13 @@ function coerceRequest(val: unknown): OpenAiChatCompletionRequest {
 }
 
 function resolveAgentResponseText(result: unknown): string {
-  const payloads = (result as { payloads?: Array<{ text?: string }> } | null)?.payloads;
+  const payloads = (result as { payloads?: Array<{ isError?: boolean; text?: string }> } | null)
+    ?.payloads;
   if (!Array.isArray(payloads) || payloads.length === 0) {
     return "No response from OpenClaw.";
   }
   const content = payloads
+    .filter((payload) => payload.isError !== true)
     .map((p) => (typeof p.text === "string" ? p.text : ""))
     .filter(Boolean)
     .join("\n\n");
@@ -750,11 +753,13 @@ function resolveAgentResponseText(result: unknown): string {
 }
 
 function resolveAgentResponseCommentary(result: unknown): string {
-  const payloads = (result as { payloads?: Array<{ text?: string }> } | null)?.payloads;
+  const payloads = (result as { payloads?: Array<{ isError?: boolean; text?: string }> } | null)
+    ?.payloads;
   if (!Array.isArray(payloads) || payloads.length === 0) {
     return "";
   }
   return payloads
+    .filter((payload) => payload.isError !== true)
     .map((p) => (typeof p.text === "string" ? p.text : ""))
     .filter(Boolean)
     .join("\n\n");
@@ -1084,6 +1089,13 @@ export async function handleOpenAiHttpRequest(
         return true;
       }
 
+      if (resolveOpenAiHttpAgentRunTerminalOutcome(result).reason !== "completed") {
+        sendJson(res, 502, {
+          error: { message: "internal error", type: "api_error" },
+        });
+        return true;
+      }
+
       const usage = resolveChatCompletionUsage(result);
       const meta = (result as { meta?: unknown } | null)?.meta;
       const { stopReason, pendingToolCalls } = resolveStopReasonAndPendingToolCalls(meta);
@@ -1197,7 +1209,24 @@ export async function handleOpenAiHttpRequest(
     if (closed || finalizeScheduled || !finalizeRequested) {
       return;
     }
-    if (!resultResolved) {
+    closed = true;
+    stopWatchingDisconnect();
+    unsubscribe();
+    if (streamIncludeUsage && finalUsage) {
+      writeUsageChunk(res, { runId, model, usage: finalUsage });
+    }
+    writeSse(res, { error });
+    writeDone(res);
+    res.end();
+  };
+
+  const maybeFinalize = () => {
+    if (closed || !finalizeRequested || !resultResolved) {
+      return;
+    }
+    // Resolved preserved errors are failures, not successful assistant stops.
+    if (finalizeRequested.status === "failed") {
+      finalizeFailedStream({ message: "internal error", type: "api_error" });
       return;
     }
     if (streamIncludeUsage && !finalUsage) {
@@ -1237,7 +1266,12 @@ export async function handleOpenAiHttpRequest(
     maybeFinalize();
   };
 
-  const unsubscribe = onAgentEvent((evt) => {
+  const requestFailedStream = (outcome: AgentRunTerminalOutcome) => {
+    finalizeRequested = { status: "failed", outcome };
+    maybeFinalize();
+  };
+
+  unsubscribe = onAgentEvent((evt) => {
     if (evt.runId !== runId) {
       return;
     }
@@ -1373,6 +1407,12 @@ export async function handleOpenAiHttpRequest(
       }
 
       finalUsage = resolveChatCompletionUsage(result);
+      const outcome = resolveOpenAiHttpAgentRunTerminalOutcome(result, readFinalization()?.outcome);
+      if (outcome.reason !== "completed") {
+        requestFailedStream(outcome);
+        return;
+      }
+
       const meta = (result as { meta?: unknown } | null)?.meta;
       const { stopReason, pendingToolCalls } = resolveStopReasonAndPendingToolCalls(meta);
 

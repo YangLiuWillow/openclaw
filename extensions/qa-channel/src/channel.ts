@@ -139,6 +139,29 @@ const qaChannelMessageAdapter = defineChannelMessageAdapter({
         receipt: createQaChannelMessageReceipt(ctx, result.messageId, "media"),
       };
     },
+    media: async (ctx) => {
+      const result = await sendQaChannelMedia({
+        cfg: ctx.cfg as CoreConfig,
+        accountId: ctx.accountId,
+        to: ctx.to,
+        text: ctx.text,
+        mediaUrl: ctx.mediaUrl,
+        mediaAccess: ctx.mediaAccess,
+        mediaLocalRoots: ctx.mediaLocalRoots,
+        mediaReadFile: ctx.mediaReadFile,
+        threadId: ctx.threadId,
+        replyToId: ctx.replyToId,
+      });
+      return {
+        messageId: result.messageId,
+        receipt: createMessageReceiptFromOutboundResults({
+          results: [{ channel: QA_CHANNEL_ID, messageId: result.messageId }],
+          threadId: ctx.threadId == null ? undefined : String(ctx.threadId),
+          replyToId: ctx.replyToId ?? undefined,
+          kind: "media",
+        }),
+      };
+    },
   },
 });
 

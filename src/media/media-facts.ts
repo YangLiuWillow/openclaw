@@ -10,6 +10,14 @@ import {
   asPositiveSafeInteger as normalizePositiveInteger,
 } from "@openclaw/normalization-core/number-coercion";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import {
+  isMeaningfulMediaFact,
+  normalizeMediaFact,
+  normalizeMediaFacts,
+  readPersistedMediaFactInputs,
+  type MediaFact,
+  type MediaFactInput,
+} from "./persisted-media-facts.js";
 import type { PromptImageOrderEntry } from "./prompt-image-order.js";
 
 /** One ordered runtime attachment; array position is its alignment identity. */
@@ -64,21 +72,6 @@ export function attachRuntimePromptMediaFacts<T extends object>(
 export function readRuntimePromptMediaFacts(message: object): MediaFact[] | undefined {
   const media = (message as Record<PropertyKey, unknown>)[RUNTIME_PROMPT_MEDIA_FACTS];
   return Array.isArray(media) ? (media as MediaFact[]) : undefined;
-}
-
-/** Reads the canonical persisted media envelope without consulting legacy top-level fields. */
-export function readPersistedMediaFacts(message: object): MediaFact[] | undefined {
-  const media = readPersistedMediaFactInputs(message);
-  return media ? normalizeMediaFacts(media) : undefined;
-}
-
-function readPersistedMediaFactInputs(message: object): MediaFactInput[] | undefined {
-  const metadata = (message as Record<string, unknown>)["__openclaw"];
-  const media =
-    metadata && typeof metadata === "object" && !Array.isArray(metadata)
-      ? (metadata as Record<string, unknown>).media
-      : undefined;
-  return Array.isArray(media) ? (media as MediaFactInput[]) : undefined;
 }
 
 const LEGACY_MEDIA_CONTEXT_KEYS = [
@@ -331,13 +324,6 @@ export function isVideoMediaFact(fact: MediaFactInput): boolean {
   return classifyMediaFact(fact) === "video";
 }
 
-type MediaFactDefaults<TInput extends MediaFactInput = MediaFactInput> = {
-  kind?: MediaKind;
-  messageId?: string;
-  workspaceDir?: string;
-  transcribed?: (media: TInput, index: number) => boolean;
-};
-
 export type MediaFactLegacyProjection = {
   /** @deprecated Use `media[0]?.path`. */
   MediaPath?: string;
@@ -403,27 +389,6 @@ export function hasStagedMediaFacts(media: readonly MediaFactInput[] | null | un
     stageable.every(
       (fact) => Boolean(normalizeOptionalString(fact.workspaceDir)) || fact.staged === true,
     )
-  );
-}
-
-export function normalizeMediaFacts<TInput extends MediaFactInput>(
-  media: readonly TInput[] | null | undefined,
-  defaults: MediaFactDefaults<TInput> = {},
-): MediaFact[] {
-  return Array.isArray(media)
-    ? media.map((entry, index) => normalizeMediaFact(entry, index, defaults))
-    : [];
-}
-
-// Empty slots exist only to keep legacy parallel-array positions aligned;
-// presence/counting sites must ignore them or blank projections ({MediaPaths: [""]})
-// route media-less messages into inbound-media handling.
-export function isMeaningfulMediaFact(fact: MediaFact): boolean {
-  return Boolean(
-    fact.path?.trim() ||
-    fact.url?.trim() ||
-    fact.contentType ||
-    (fact.kind && fact.kind !== "unknown"),
   );
 }
 

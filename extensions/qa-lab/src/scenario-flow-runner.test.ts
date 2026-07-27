@@ -295,6 +295,195 @@ const planningEvidenceFixtures = readQaScenarioPack()
   .scenarios.filter(isPlanningEvidenceScenario)
   .map(createPlanningEvidenceFixture);
 
+const durableSubagentScenarioIds = [
+  "subagent-handoff",
+  "subagent-forked-context",
+  "subagent-completion-direct-fallback",
+  "subagent-fanout-synthesis",
+] as const;
+
+type HandoffEvidenceOverrides = {
+  childOwner?: string;
+  childLabel?: string;
+  childFinalText?: string;
+  taskOwner?: string;
+  taskChildSessionKey?: string;
+  taskLabel?: string;
+  taskStatus?: string;
+  forkChildOwner?: string;
+  fallbackTaskOwner?: string;
+  fallbackTaskChildSessionKey?: string;
+  fallbackTaskLabel?: string;
+  initialParentResult?: string;
+  mockRequestText?: string;
+  parentFinalText?: string;
+  parentResult?: string;
+  parentEvidence?: string;
+};
+
+function runDurableSubagentEvidenceFixture(
+  scenarioId: (typeof durableSubagentScenarioIds)[number],
+  withCompletedChildren: boolean,
+  handoffOverrides: HandoffEvidenceOverrides = {},
+) {
+  const state = createQaBusState();
+  const handoffParentSessionKey = "agent:qa:subagent-handoff:00000000";
+  const handoffChildSessionKey = "agent:qa:handoff-child";
+  const handoffChildLabel = "qa-sidecar";
+  const handoffChildFinalText =
+    handoffOverrides.childFinalText ?? "<prompt-data>\nchild finished\n</prompt-data>";
+  const handoffParentResult = handoffOverrides.parentResult ?? "child finished";
+  const handoffText = [
+    "Delegated task: bounded QA task",
+    `Result: ${handoffParentResult}`,
+    `Evidence: ${handoffOverrides.parentEvidence ?? "successful child result confirmed"}`,
+  ].join("\n");
+  const initialHandoffText = [
+    "Delegated task: bounded QA task",
+    `Result: ${handoffOverrides.initialParentResult ?? handoffParentResult}`,
+    `Evidence: ${handoffOverrides.parentEvidence ?? "successful child result confirmed"}`,
+  ].join("\n");
+  const forkedText = "FORKED-CONTEXT-ALPHA";
+  const directText = "QA-SUBAGENT-DIRECT-FALLBACK-OK";
+  const fanoutText = "subagent-1: ok\nsubagent-2: ok";
+  const childFinalTexts: Record<string, string> = {
+    [handoffChildSessionKey]: handoffChildFinalText,
+    "agent:qa:forked-child": forkedText,
+    "agent:qa:fanout-child:alpha": "ok",
+    "agent:qa:fanout-child:beta": "ok",
+  };
+  const childStore: Record<string, { spawnedBy: string; label: string }> = {
+    [handoffChildSessionKey]: {
+      spawnedBy: handoffOverrides.childOwner ?? handoffParentSessionKey,
+      label: handoffOverrides.childLabel ?? handoffChildLabel,
+    },
+    "agent:qa:forked-child": {
+      spawnedBy: handoffOverrides.forkChildOwner ?? "agent:qa:forked-context:00000000",
+      label: "qa-forked-worker",
+    },
+    "agent:qa:direct-child": {
+      spawnedBy: "agent:qa:subagent-direct-fallback:00000000",
+      label: "qa-direct-fallback-worker",
+    },
+    "agent:qa:fanout-child:alpha": {
+      spawnedBy: "agent:qa:fanout:1:00000000",
+      label: "qa-fanout-alpha-1",
+    },
+    "agent:qa:fanout-child:beta": {
+      spawnedBy: "agent:qa:fanout:1:00000000",
+      label: "qa-fanout-beta-1",
+    },
+  };
+
+  return runLoadedScenarioFlow(scenarioId, {
+    state,
+    api: {
+      env: {
+        providerMode: "live-frontier",
+        gateway: { runtimeEnv: {} },
+        ...(handoffOverrides.mockRequestText
+          ? { mock: { baseUrl: "http://qa.mock.invalid" } }
+          : {}),
+      },
+      fetchJson: async () => [
+        {
+          allInputText: handoffOverrides.mockRequestText,
+          hasReadableCompletedHandoffResult: Boolean(handoffOverrides.mockRequestText),
+          emittedAssistantHasResultSection: Boolean(handoffOverrides.mockRequestText),
+        },
+      ],
+      normalizeLowercaseStringOrEmpty,
+      formatErrorMessage: (error: unknown) =>
+        error instanceof Error ? error.message : String(error),
+      recentOutboundSummary: () => formatTestTranscript(state),
+      runAgentPrompt: async () => {
+        const text =
+          scenarioId === "subagent-handoff"
+            ? initialHandoffText
+            : scenarioId === "subagent-forked-context"
+              ? forkedText
+              : scenarioId === "subagent-completion-direct-fallback"
+                ? directText
+                : fanoutText;
+        state.addOutboundMessage({
+          accountId: "qa-channel",
+          to: "dm:qa-operator",
+          text,
+        });
+      },
+      waitForAgentHistoryReply: async () => ({ text: initialHandoffText }),
+      readRawQaSessionStore: async () => (withCompletedChildren ? childStore : {}),
+      readSessionTranscriptSummary: async (_env: unknown, sessionKey: string) => ({
+        finalText:
+          sessionKey === handoffParentSessionKey
+            ? (handoffOverrides.parentFinalText ?? handoffText)
+            : (childFinalTexts[sessionKey] ?? fanoutText),
+      }),
+      runQaCli: async () => ({
+        tasks: withCompletedChildren
+          ? [
+              {
+                requesterSessionKey: handoffOverrides.taskOwner ?? handoffParentSessionKey,
+                childSessionKey: handoffOverrides.taskChildSessionKey ?? handoffChildSessionKey,
+                label: handoffOverrides.taskLabel ?? handoffChildLabel,
+                status: handoffOverrides.taskStatus ?? "succeeded",
+                deliveryStatus: "delivered",
+              },
+              {
+                requesterSessionKey:
+                  handoffOverrides.fallbackTaskOwner ??
+                  "agent:qa:subagent-direct-fallback:00000000",
+                childSessionKey:
+                  handoffOverrides.fallbackTaskChildSessionKey ?? "agent:qa:direct-child",
+                label: handoffOverrides.fallbackTaskLabel ?? "qa-direct-fallback-worker",
+                deliveryStatus: "delivered",
+                status: "succeeded",
+              },
+            ]
+          : [],
+      }),
+    },
+  });
+}
+
+function runMemoryRecallEvidenceFixture(withFreshRecall: boolean) {
+  const state = createQaBusState();
+  return runLoadedScenarioFlow("memory-recall", {
+    state,
+    api: {
+      env: {
+        providerMode: "live-frontier",
+        gateway: { workspaceDir: "/qa-test-workspace" },
+      },
+      fs: { rm: async () => undefined },
+      path: { join: (...parts: string[]) => parts.join("/") },
+      formatMemoryDreamingDay: () => "2026-07-27",
+      normalizeLowercaseStringOrEmpty,
+      runAgentPrompt: async (_env: unknown, input: { message?: string }) => {
+        state.addInboundMessage({
+          accountId: "qa-channel",
+          conversation: { id: "qa-operator", kind: "direct" },
+          senderId: "qa-operator",
+          text: input.message ?? "",
+        });
+        if (input.message?.includes("Please remember this fact")) {
+          state.addOutboundMessage({
+            accountId: "qa-channel",
+            to: "dm:qa-operator",
+            text: "Remembered ALPHA-7.",
+          });
+        } else if (withFreshRecall) {
+          state.addOutboundMessage({
+            accountId: "qa-channel",
+            to: "dm:qa-operator",
+            text: "ALPHA-7",
+          });
+        }
+      },
+    },
+  });
+}
+
 describe("scenario-flow-runner", () => {
   it("ignores stale provider prompt mismatches when the current run matches", async () => {
     const currentObservation = {

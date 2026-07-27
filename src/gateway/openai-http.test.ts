@@ -134,6 +134,36 @@ function parseSseDataLines(text: string): string[] {
     .map((line) => line.slice("data: ".length));
 }
 
+const PRESERVED_STREAM_FAILURE_CASES = [
+  {
+    name: "an exhausted fallback result",
+    text: "Terminal tool summary",
+    lifecycle: { fallbackExhaustedFailure: true },
+    error: {
+      kind: "incomplete_turn",
+      message: "raw exhausted provider detail should stay private",
+      fallbackSafe: true,
+      terminalPresentation: true,
+    },
+  },
+  {
+    name: "a non-replayable error result",
+    text: "Command may have changed state",
+    lifecycle: { replayInvalid: true },
+    error: {
+      kind: "incomplete_turn",
+      message: "raw non-replayable provider detail should stay private",
+      fallbackSafe: false,
+    },
+  },
+] as const;
+
+const PRESERVED_STREAM_LIFECYCLE_CASES = [
+  { label: "after an error lifecycle", emitError: true, emitEnd: false },
+  { label: "without an error lifecycle", emitError: false, emitEnd: false },
+  { label: "after a superseded error lifecycle", emitError: true, emitEnd: true },
+] as const;
+
 type FirstAgentCommandOptions = {
   clientTools?: Array<{
     function?: {
@@ -1927,6 +1957,268 @@ describe("OpenAI-compatible HTTP API (e2e)", () => {
     expect(json.error?.message).toContain("Invalid 'temperature'");
     expect(agentCommandMock).toHaveBeenCalledTimes(1);
   });
+
+  it("completes a successful non-replayable tool turn", async () => {
+    agentCommand.mockClear();
+    agentCommand.mockResolvedValueOnce({
+      payloads: [{ text: "FAKE_PLUGIN_OK fake_plugin_tool_17" }],
+      meta: {
+        agentMeta: { usage: { input: 128, output: 40, total: 168 } },
+        livenessState: "working",
+        replayInvalid: true,
+        stopReason: "stop",
+      },
+    } as never);
+
+    const res = await postChatCompletions(enabledPort, {
+      model: "openclaw",
+      messages: [{ role: "user", content: "tool search qa check target=fake_plugin_tool_17" }],
+    });
+    const body = await res.text();
+    expect(res.status, body).toBe(200);
+    const response = JSON.parse(body) as {
+      choices?: Array<{ finish_reason?: string; message?: { content?: string } }>;
+      usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+    };
+    expect(response.choices?.[0]?.message?.content).toBe("FAKE_PLUGIN_OK fake_plugin_tool_17");
+    expect(response.choices?.[0]?.finish_reason).toBe("stop");
+    expect(response.usage).toEqual({
+      prompt_tokens: 128,
+      completion_tokens: 40,
+      total_tokens: 168,
+    });
+    expect(agentCommand).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])(
+    "completes a recovered chat after an earlier error payload with stream=%s",
+    async (stream) => {
+      agentCommand.mockClear();
+      agentCommand.mockResolvedValueOnce({
+        payloads: [
+          { text: "Historical failed provider attempt", isError: true },
+          { text: "fallback recovered" },
+          {},
+        ],
+      } as never);
+
+      const res = await postChatCompletions(enabledPort, {
+        stream,
+        model: "openclaw",
+        messages: [{ role: "user", content: "hi" }],
+      });
+      const body = await res.text();
+      expect(res.status, body).toBe(200);
+
+      if (stream) {
+        const data = parseSseDataLines(body);
+        const chunks = data
+          .filter((line) => line !== "[DONE]")
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        expect(chunks.filter((chunk) => "error" in chunk)).toHaveLength(0);
+        expect(
+          chunks
+            .flatMap(
+              (chunk) =>
+                (chunk.choices as Array<{ finish_reason?: string | null }> | undefined) ?? [],
+            )
+            .filter((choice) => choice.finish_reason === "stop"),
+        ).toHaveLength(1);
+        expect(data.at(-1)).toBe("[DONE]");
+        expect(body).toContain("fallback recovered");
+      } else {
+        const response = JSON.parse(body) as {
+          choices?: Array<{ finish_reason?: string; message?: { content?: string } }>;
+        };
+        expect(response.choices?.[0]?.message?.content).toContain("fallback recovered");
+        expect(response.choices?.[0]?.finish_reason).toBe("stop");
+      }
+
+      expect(agentCommand).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([false, true])(
+    "completes a recovered media-only chat after an earlier error payload with stream=%s",
+    async (stream) => {
+      const privateFailure = "Historical private provider failure";
+      agentCommand.mockClear();
+      agentCommand.mockResolvedValueOnce({
+        payloads: [
+          { text: privateFailure, isError: true },
+          {
+            mediaUrl: "https://example.invalid/recovered-image.png",
+            mediaUrls: ["https://example.invalid/recovered-document.pdf"],
+          },
+        ],
+      } as never);
+
+      const res = await postChatCompletions(enabledPort, {
+        stream,
+        model: "openclaw",
+        messages: [{ role: "user", content: "recover the generated attachment" }],
+      });
+      const body = await res.text();
+      expect(res.status, body).toBe(200);
+
+      if (stream) {
+        const data = parseSseDataLines(body);
+        const chunks = data
+          .filter((line) => line !== "[DONE]")
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        expect(chunks.filter((chunk) => "error" in chunk)).toHaveLength(0);
+        expect(
+          chunks
+            .flatMap(
+              (chunk) =>
+                (chunk.choices as Array<{ finish_reason?: string | null }> | undefined) ?? [],
+            )
+            .filter((choice) => choice.finish_reason === "stop"),
+        ).toHaveLength(1);
+        expect(data.filter((line) => line === "[DONE]")).toHaveLength(1);
+        expect(data.at(-1)).toBe("[DONE]");
+      } else {
+        const response = JSON.parse(body) as {
+          choices?: Array<{ finish_reason?: string; message?: { content?: string } }>;
+        };
+        expect(response.choices?.[0]?.finish_reason).toBe("stop");
+      }
+
+      expect(body).not.toContain("api_error");
+      expect(body).not.toContain(privateFailure);
+      expect(agentCommand).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([false, true])(
+    "preserves a failed chat when only transient notices follow with stream=%s",
+    async (stream) => {
+      const privateFailure = "Historical private provider failure";
+      const notices = [
+        { text: "Private commentary notice", isCommentary: true },
+        { text: "Private compaction notice", isCompactionNotice: true },
+        { text: "Private fallback notice", isFallbackNotice: true },
+        { text: "Private reasoning snapshot", isReasoningSnapshot: true },
+        { text: "Private status notice", isStatusNotice: true },
+        { text: "Private hidden notice", visible: false },
+      ];
+      agentCommand.mockClear();
+      agentCommand.mockResolvedValueOnce({
+        payloads: [{ text: privateFailure, isError: true }, ...notices],
+      } as never);
+
+      const res = await postChatCompletions(enabledPort, {
+        stream,
+        model: "openclaw",
+        messages: [{ role: "user", content: "finish the failed request" }],
+      });
+      const body = await res.text();
+
+      if (stream) {
+        expect(res.status, body).toBe(200);
+        const data = parseSseDataLines(body);
+        const chunks = data
+          .filter((line) => line !== "[DONE]")
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        expect(chunks.filter((chunk) => "error" in chunk)).toEqual([
+          { error: { message: "internal error", type: "api_error" } },
+        ]);
+        expect(
+          chunks
+            .flatMap(
+              (chunk) =>
+                (chunk.choices as Array<{ finish_reason?: string | null }> | undefined) ?? [],
+            )
+            .filter((choice) => choice.finish_reason === "stop"),
+        ).toHaveLength(0);
+        expect(data.filter((line) => line === "[DONE]")).toHaveLength(1);
+        expect(data.at(-1)).toBe("[DONE]");
+      } else {
+        expect(res.status, body).toBe(502);
+        expect(JSON.parse(body)).toEqual({
+          error: { message: "internal error", type: "api_error" },
+        });
+      }
+
+      expect(body).not.toContain(privateFailure);
+      for (const notice of notices) {
+        expect(body).not.toContain(notice.text);
+      }
+      expect(agentCommand).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([false, true])(
+    "preserves a failed chat when its final payload is whitespace with stream=%s",
+    async (stream) => {
+      const privateFailure = "Historical private provider failure";
+      agentCommand.mockClear();
+      agentCommand.mockResolvedValueOnce({
+        payloads: [{ text: privateFailure, isError: true }, { text: " \t\n " }],
+      } as never);
+
+      const res = await postChatCompletions(enabledPort, {
+        stream,
+        model: "openclaw",
+        messages: [{ role: "user", content: "hi" }],
+      });
+      const body = await res.text();
+
+      if (stream) {
+        expect(res.status, body).toBe(200);
+        const data = parseSseDataLines(body);
+        const chunks = data
+          .filter((line) => line !== "[DONE]")
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        expect(chunks.filter((chunk) => "error" in chunk)).toEqual([
+          { error: { message: "internal error", type: "api_error" } },
+        ]);
+        expect(
+          chunks
+            .flatMap(
+              (chunk) =>
+                (chunk.choices as Array<{ finish_reason?: string | null }> | undefined) ?? [],
+            )
+            .filter((choice) => choice.finish_reason === "stop"),
+        ).toHaveLength(0);
+        expect(data.filter((line) => line === "[DONE]")).toHaveLength(1);
+        expect(data.at(-1)).toBe("[DONE]");
+      } else {
+        expect(res.status, body).toBe(502);
+        expect(JSON.parse(body)).toEqual({
+          error: { message: "internal error", type: "api_error" },
+        });
+      }
+
+      expect(body).not.toContain(privateFailure);
+      expect(agentCommand).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(PRESERVED_STREAM_FAILURE_CASES)(
+    "fails non-stream chat completions for $name without exposing provider details",
+    async ({ text, lifecycle, error }) => {
+      agentCommand.mockClear();
+      agentCommand.mockResolvedValueOnce({
+        payloads: [{ text, isError: true }],
+        meta: { ...lifecycle, error },
+      } as never);
+
+      const res = await postChatCompletions(enabledPort, {
+        model: "openclaw",
+        messages: [{ role: "user", content: "hi" }],
+      });
+
+      expect(res.status).toBe(502);
+      const body = await res.text();
+      expect(JSON.parse(body)).toEqual({
+        error: { message: "internal error", type: "api_error" },
+      });
+      expect(body).not.toContain(text);
+      expect(body).not.toContain(error.message);
+      expect(agentCommand).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("forwards response_format into streamParams", async () => {
     const port = enabledPort;

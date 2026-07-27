@@ -144,6 +144,21 @@ export function buildAssistantText(input: ResponsesInputItem[], body: Record<str
     : "";
   const userTexts = extractAllUserTexts(input);
   const allInputText = extractAllRequestTexts(input, body);
+  const completedImageMediaPath = readCompletedImageGenerationMediaPath(allInputText);
+  if (completedImageMediaPath) {
+    return `Protocol note: generated the QA lighthouse image successfully.\nMEDIA:${completedImageMediaPath}`;
+  }
+  const completedSubagentResult = readCompletedSubagentHandoffResult(allInputText);
+  if (completedSubagentResult) {
+    return [
+      "Delegated task:",
+      "- Inspect the QA workspace via a bounded subagent.",
+      "Result:",
+      `- ${completedSubagentResult}`,
+      "Evidence:",
+      "- The successful qa-sidecar child completed and its actual result was delivered.",
+    ].join("\n");
+  }
   const rememberedFact = extractRememberedFact(userTexts);
   const model = typeof body.model === "string" ? body.model : "";
   const memorySnippet =

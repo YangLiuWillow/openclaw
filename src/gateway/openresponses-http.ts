@@ -9,6 +9,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { resolveIntegerOption } from "@openclaw/normalization-core/number-coercion";
+import {
+  buildAgentRunTerminalOutcome,
+  mergeAgentRunTerminalOutcome,
+  type AgentRunTerminalOutcome,
+} from "../agents/agent-run-terminal-outcome.js";
 import { isClientToolNameConflictError } from "../agents/agent-tool-definition-adapter.js";
 import type { ImageContent } from "../agents/command/types.js";
 import type { ClientToolDefinition } from "../agents/embedded-agent-runner/run/params.js";
@@ -75,6 +80,7 @@ import {
 } from "./open-responses.schema.js";
 import { resolveAgentRunUsage } from "./openai-agent-run-usage.js";
 import { resolveOpenAiCompatError } from "./openai-compat-errors.js";
+import { resolveOpenAiHttpAgentRunTerminalOutcome } from "./openai-http-terminal-outcome.js";
 import {
   isToolChoiceConstraintSatisfied,
   resolveUnsatisfiedToolChoiceMessage,
@@ -104,6 +110,7 @@ const MAX_RESPONSE_SESSION_ENTRIES = 500;
 type ResponseSessionScope = {
   authSubject: string;
   agentId: string;
+  user?: string;
   requestedSessionKey?: string;
 };
 
@@ -116,10 +123,12 @@ const responseSessionMap = new Map<string, ResponseSessionEntry>();
 
 function normalizeResponseSessionScope(scope: ResponseSessionScope): ResponseSessionScope {
   const authSubject = scope.authSubject.trim();
+  const user = scope.user?.trim();
   const requestedSessionKey = scope.requestedSessionKey?.trim();
   return {
     authSubject,
     agentId: scope.agentId,
+    user: user || undefined,
     requestedSessionKey: requestedSessionKey || undefined,
   };
 }
@@ -145,10 +154,12 @@ function createResponseSessionScope(params: {
   auth: ResolvedGatewayAuth;
   requestAuth: AuthorizedGatewayHttpRequest;
   agentId: string;
+  user?: string;
 }): ResponseSessionScope {
   return normalizeResponseSessionScope({
     authSubject: resolveResponseSessionAuthSubject(params),
     agentId: params.agentId,
+    user: params.user,
     requestedSessionKey: getHeader(params.req, "x-openclaw-session-key"),
   });
 }
@@ -157,9 +168,12 @@ function matchesResponseSessionScope(
   entry: ResponseSessionEntry,
   scope: ResponseSessionScope,
 ): boolean {
+  // Shared bearer credentials do not authenticate an individual SDK user.
+  // Preserve anonymous continuations without allowing omission to bypass a named user.
   return (
     entry.authSubject === scope.authSubject &&
     entry.agentId === scope.agentId &&
+    entry.user === scope.user &&
     entry.requestedSessionKey === scope.requestedSessionKey
   );
 }
@@ -623,9 +637,10 @@ export async function handleOpenResponsesHttpRequest(
     auth: opts.auth,
     requestAuth: handled.requestAuth,
     agentId: resolved.agentId,
+    user,
   });
   // Resolve session key: reuse previous_response_id only when it matches the
-  // same auth-subject/agent/requested-session scope as the current request.
+  // same auth-subject/agent/user/requested-session scope as the current request.
   const previousSessionKey = lookupResponseSession(
     payload.previous_response_id,
     responseSessionScope,
@@ -698,8 +713,26 @@ export async function handleOpenResponsesHttpRequest(
         return true;
       }
 
-      const payloads = (result as { payloads?: Array<{ text?: string }> } | null)?.payloads;
       const usage = extractUsageFromResult(result);
+      if (resolveOpenAiHttpAgentRunTerminalOutcome(result).reason !== "completed") {
+        const failed = createResponseResource({
+          id: responseId,
+          model,
+          status: "failed",
+          output: [],
+          error: { code: "api_error", message: "internal error" },
+          usage,
+        });
+        rememberResponseSession();
+        sendJson(res, 502, failed);
+        return true;
+      }
+
+      const payloads = (
+        result as {
+          payloads?: Array<{ isError?: boolean; text?: string }>;
+        } | null
+      )?.payloads;
       const meta = (result as { meta?: unknown } | null)?.meta;
       const { stopReason, pendingToolCalls } = resolveStopReasonAndPendingToolCalls(meta);
 
@@ -735,6 +768,7 @@ export async function handleOpenResponsesHttpRequest(
         const assistantText =
           Array.isArray(payloads) && payloads.length > 0
             ? payloads
+                .filter((replyPayload) => replyPayload.isError !== true)
                 .map((p) => (typeof p.text === "string" ? p.text : ""))
                 .filter(Boolean)
                 .join("\n\n")
@@ -762,6 +796,9 @@ export async function handleOpenResponsesHttpRequest(
           );
         }
 
+        // An emitted client function call completes this model turn; its result
+        // belongs to the next request. `incomplete` means truncated generation
+        // and makes Responses clients discard or misclassify the tool call.
         const response = createResponseResource({
           id: responseId,
           model,
@@ -777,6 +814,7 @@ export async function handleOpenResponsesHttpRequest(
       const content =
         Array.isArray(payloads) && payloads.length > 0
           ? payloads
+              .filter((replyPayload) => replyPayload.isError !== true)
               .map((p) => (typeof p.text === "string" ? p.text : ""))
               .filter(Boolean)
               .join("\n\n")
@@ -871,10 +909,24 @@ export async function handleOpenResponsesHttpRequest(
     if (closed || finalizeScheduled) {
       return;
     }
-    if (!finalizeRequested) {
-      return;
+    closed = true;
+    stopWatchingDisconnect();
+    unsubscribe();
+    writeSseEvent(res, { type: "response.failed", response });
+    writeDone(res);
+    res.end();
+    if (emitErrorLifecycle) {
+      // Unsubscribe first so lifecycle observers cannot replace the failed SSE.
+      emitAgentEvent({
+        runId: responseId,
+        stream: "lifecycle",
+        data: { phase: "error" },
+      });
     }
-    if (!finalUsage) {
+  };
+
+  const maybeFinalize = () => {
+    if (closed || !finalizeRequested || !finalUsage) {
       return;
     }
     // Lifecycle listeners can queue assistant flushes after this listener runs;
@@ -1158,6 +1210,11 @@ export async function handleOpenResponsesHttpRequest(
       });
 
       finalUsage = extractUsageFromResult(result);
+      const outcome = resolveOpenAiHttpAgentRunTerminalOutcome(result, readFinalization()?.outcome);
+      if (outcome.reason !== "completed") {
+        requestFinalize({ status: "failed", outcome });
+        return;
+      }
 
       if (unrepresentableAssistantReplacement) {
         finalizeUnrepresentableAssistantReplacement();
@@ -1166,9 +1223,13 @@ export async function handleOpenResponsesHttpRequest(
 
       // Check for pending client tool calls BEFORE maybeFinalize() because the
       // lifecycle:end event may already have requested finalization.
-      const resultAny = result as { payloads?: Array<{ text?: string }>; meta?: unknown };
+      const resultAny = result as {
+        payloads?: Array<{ isError?: boolean; text?: string }>;
+        meta?: unknown;
+      };
       const resultPayloadText = Array.isArray(resultAny.payloads)
         ? resultAny.payloads
+            .filter((replyPayload) => replyPayload.isError !== true)
             .map((p) => (typeof p.text === "string" ? p.text : ""))
             .filter(Boolean)
             .join("\n\n")
@@ -1195,13 +1256,8 @@ export async function handleOpenResponsesHttpRequest(
           },
           usage: finalUsage ?? createEmptyUsage(),
         });
-        closed = true;
-        stopWatchingDisconnect();
-        unsubscribe();
         rememberResponseSession();
-        writeSseEvent(res, { type: "response.failed", response: failed });
-        writeDone(res);
-        res.end();
+        finalizeFailedResponse(failed);
         return;
       }
 
@@ -1314,8 +1370,9 @@ export async function handleOpenResponsesHttpRequest(
 
         accumulatedText = content;
         sawAssistantDelta = true;
-        if (finalizeStatus !== null) {
-          finalizeRequested = { status: finalizeStatus, text: content };
+        const finalization = readFinalization();
+        if (finalization?.status === "completed") {
+          finalizeRequested = { ...finalization, text: content };
         }
 
         writeSseEvent(res, {

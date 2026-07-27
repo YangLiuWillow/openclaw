@@ -930,28 +930,22 @@ export function buildOpenAIProvider(): ProviderPlugin {
       order: "simple",
       run: async (ctx) => {
         const auth = ctx.resolveProviderAuth(PROVIDER_ID);
-        try {
-          const { resolveApiKeyForProvider, resolveProviderAuthProfileMetadata } =
-            await import("openclaw/plugin-sdk/provider-auth-runtime");
-          const runtimeAuth = await resolveApiKeyForProvider({
-            provider: PROVIDER_ID,
-            cfg: ctx.config,
-            ...(ctx.agentDir ? { agentDir: ctx.agentDir } : {}),
-            ...(ctx.workspaceDir ? { workspaceDir: ctx.workspaceDir } : {}),
-            ...(auth.profileId
-              ? {
-                  profileId: auth.profileId,
-                  lockedProfile: true,
-                }
-              : {}),
-          });
-          if (runtimeAuth && isCodexCatalogAuthMode(runtimeAuth.mode) && runtimeAuth.apiKey) {
-            const metadata = resolveProviderAuthProfileMetadata({
+        // Catalog auth is already selected. Re-resolving an explicit API key
+        // would let an unrelated OAuth profile replace its account and models.
+        if (auth.mode !== "api_key") {
+          try {
+            const { resolveApiKeyForProvider, resolveProviderAuthProfileMetadata } =
+              await import("openclaw/plugin-sdk/provider-auth-runtime");
+            const runtimeAuth = await resolveApiKeyForProvider({
               provider: PROVIDER_ID,
               cfg: ctx.config,
               ...(ctx.agentDir ? { agentDir: ctx.agentDir } : {}),
-              ...((runtimeAuth.profileId ?? auth.profileId)
-                ? { profileId: runtimeAuth.profileId ?? auth.profileId }
+              ...(ctx.workspaceDir ? { workspaceDir: ctx.workspaceDir } : {}),
+              ...(auth.profileId
+                ? {
+                    profileId: auth.profileId,
+                    lockedProfile: true,
+                  }
                 : {}),
             });
             const catalog = scopeOpenAICatalogOutcome(
@@ -966,9 +960,6 @@ export function buildOpenAIProvider(): ProviderPlugin {
               ...(catalog.outcome ? { outcomes: [catalog.outcome] } : {}),
             };
           }
-        } catch {
-          // OAuth discovery is advisory; fall through so configured API-key
-          // auth can still publish the standard OpenAI catalog.
         }
         if (auth.mode === "api_key" && auth.apiKey) {
           const catalog = scopeOpenAICatalogOutcome(
@@ -1044,7 +1035,11 @@ export function buildOpenAIProvider(): ProviderPlugin {
     },
     ...responsesHooks,
     prepareExtraParams: (ctx) => {
-      const providerConfig = ctx.config?.models?.providers?.[PROVIDER_ID];
+      const providerConfig = resolveAuthoredOpenAIConfigRoute({
+        provider: ctx.provider,
+        modelId: ctx.modelId,
+        config: ctx.config,
+      })?.configuredProvider;
       const useCodexTransport =
         shouldUseCodexResponsesHooks({
           provider: ctx.provider,
