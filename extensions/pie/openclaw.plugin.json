@@ -1,0 +1,55 @@
+{
+  "id": "pie",
+  "activation": {
+    "onStartup": false
+  },
+  "enabledByDefault": true,
+  "providers": ["pie"],
+  "modelCatalog": {
+    "discovery": {
+      "pie": "refreshable"
+    }
+  },
+  "providerRequest": {
+    "providers": {
+      "pie": {
+        "family": "pie",
+        "openAICompletions": {
+          "supportsStreamingUsage": true
+        }
+      }
+    }
+  },
+  "modelPricing": {
+    "providers": {
+      "pie": {
+        "external": false
+      }
+    }
+  },
+  "setup": {
+    "providers": [
+      {
+        "id": "pie",
+        "envVars": ["PIE_API_KEY"]
+      }
+    ]
+  },
+  "providerAuthChoices": [
+    {
+      "provider": "pie",
+      "method": "custom",
+      "choiceId": "pie",
+      "choiceLabel": "Pie",
+      "choiceHint": "Local Pie inference engine (programmable KV cache)",
+      "groupId": "pie",
+      "groupLabel": "Pie",
+      "groupHint": "Local/self-hosted OpenAI-compatible"
+    }
+  ],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

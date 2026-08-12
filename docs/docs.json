@@ -1556,6 +1556,7 @@
                   "providers/opencode-go",
                   "providers/openrouter",
                   "providers/perplexity-provider",
+                  "providers/pie",
                   "providers/pixverse",
                   "providers/qianfan",
                   "providers/qwen",

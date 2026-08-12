@@ -500,6 +500,7 @@ const BUILT_IN_MODEL_PROVIDER_OVERLAY_IDS = new Set([
   "opencode",
   "opencode-go",
   "openrouter",
+  "pie",
   "qianfan",
   "qwen",
   "qwen-token-plan",
