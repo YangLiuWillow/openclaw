@@ -1,7 +1,7 @@
 // Diffs plugin module implements url behavior.
+import { resolveGatewayPort } from "openclaw/plugin-sdk/core";
 import type { OpenClawConfig } from "../api.js";
 
-const DEFAULT_GATEWAY_PORT = 18789;
 type ViewerBaseUrlFieldName = "baseUrl" | "viewerBaseUrl";
 
 export function buildViewerUrl(params: {
@@ -47,8 +47,7 @@ export function normalizeViewerBaseUrl(
 
 function resolveGatewayBaseUrl(config: OpenClawConfig): string {
   const scheme = config.gateway?.tls?.enabled ? "https" : "http";
-  const port =
-    typeof config.gateway?.port === "number" ? config.gateway.port : DEFAULT_GATEWAY_PORT;
+  const port = resolveGatewayPort(config);
   const customHost = config.gateway?.customBindHost?.trim();
 
   if (config.gateway?.bind === "custom" && customHost) {
